@@ -243,6 +243,7 @@ class SohPhysicalInventoryWizard(models.TransientModel):
 
         downloaded = {line.product_id.id: line for line in download.line_ids}
         counted = OrderedDict()
+        row_of = {}
         errors = []
         rows_read = 0
         for row_no, row in enumerate(rows_iter, start=2):
@@ -284,6 +285,7 @@ class SohPhysicalInventoryWizard(models.TransientModel):
                     row=row_no, product=product.display_name))
                 continue
             counted[product_id] = qty
+            row_of[product_id] = row_no
 
         if errors:
             shown = errors[:MAX_ERRORS_SHOWN]
@@ -304,6 +306,36 @@ class SohPhysicalInventoryWizard(models.TransientModel):
                 counted[pid] = live[pid].ideal_soh
             else:
                 edited.add(pid)
+
+        # Lot-valuated products need the difference to go into a lot. When that
+        # is not possible, stop here with a clear message (nothing is saved).
+        lot_errors = []
+        for pid in changed:
+            problem = self._lot_stock_problem(
+                downloaded[pid].product_id, counted[pid], downloaded[pid].kg_factor or 1.0)
+            if not problem:
+                continue
+            kind, available = problem
+            name = downloaded[pid].product_id.sudo().display_name
+            if kind == 'no_lot':
+                lot_errors.append(_(
+                    'Row %(row)s: %(product)s is tracked by lot but has no lot with stock, '
+                    'so its count cannot be added. Create a lot with stock first (receipt, MO '
+                    'or Update Quantity), or leave its Physical Inventory blank.',
+                    row=row_of.get(pid), product=name))
+            else:
+                lot_errors.append(_(
+                    'Row %(row)s: %(product)s: the count is lower than the stock available in '
+                    'lots (%(available).3f), so the difference cannot be taken from a lot. '
+                    'Check its lot stock, or leave its Physical Inventory blank.',
+                    row=row_of.get(pid), product=name, available=available))
+        if lot_errors:
+            shown = lot_errors[:MAX_ERRORS_SHOWN]
+            if len(lot_errors) > MAX_ERRORS_SHOWN:
+                shown.append(_('…and %(n)s more problems.', n=len(lot_errors) - MAX_ERRORS_SHOWN))
+            return self._reject(
+                _('Nothing was saved. Fix these rows and upload again:') + '\n' + '\n'.join(shown),
+                rows_read=rows_read)
 
         self.line_ids.unlink()
         self.write({
@@ -349,17 +381,57 @@ class SohPhysicalInventoryWizard(models.TransientModel):
         return self._main_stock_location()
 
     @api.model
-    def _plan_adjustments(self, product, location, loc_quants, diff):
-        """Return {quant: new_quantity} for one product in one location.
+    def _lot_quants_of(self, quants):
+        """Stock that sits in a lot (not in a package or owned by someone)."""
+        return quants.filtered(lambda q: q.lot_id and not q.package_id and not q.owner_id)
 
-        Increase: added to the newest lot (or the quant without lot).
-        Decrease: taken from the oldest lots first (FIFO); anything left
-        is taken from the quant without lot.
+    @api.model
+    def _lot_stock_problem(self, product, counted_qty, factor):
+        """Say whether the count of a lot-valuated product cannot be booked.
+
+        Returns None when it can, ('no_lot', 0) when the count adds stock but
+        the product has no lot to add it to, or ('too_low', available) when the
+        count takes out more than the stock available in lots.
+        """
+        product = product.sudo()
+        if not (product.product_tmpl_id.lot_valuated and product.tracking in ('lot', 'serial')):
+            return None
+        quants = self.env['stock.quant'].sudo().search([
+            ('product_id', '=', product.id),
+            ('location_id.usage', '=', 'internal'),
+            ('company_id', '!=', False),
+        ])
+        diff = counted_qty / factor - sum(quants.mapped('quantity'))
+        if abs(diff * factor) < 0.0005 or float_is_zero(diff, precision_rounding=product.uom_id.rounding):
+            return None
+        if diff > 0:
+            location = self._adjust_location(quants)
+            pool = self._lot_quants_of(quants.filtered(lambda q: q.location_id == location)) \
+                or self._lot_quants_of(quants.filtered(lambda q: q.quantity))
+            return None if pool else ('no_lot', 0.0)
+        available = sum(q.quantity for q in quants if q.lot_id and q.quantity > 0)
+        if not float_is_zero(-diff - available, precision_rounding=product.uom_id.rounding) and -diff > available:
+            return ('too_low', available * factor)
+        return None
+
+    @api.model
+    def _plan_adjustments(self, product, location, quants, diff):
+        """Return {quant: new_quantity} for one product.
+
+        `quants` is the product's stock in every internal location; `location`
+        is the main place where a missing quant is created.
+
+        Increase: added to the newest lot in `location`; if there is none, to
+        the newest lot in any location; otherwise to the quant without lot.
+        Decrease: taken from the oldest stock first (FIFO) in every location.
+        Lot-valuated products are taken from lots only. Anything left is taken
+        from the quant without lot in `location`.
         """
         Quant = self.env['stock.quant'].sudo()
         rounding = product.uom_id.rounding
         oldest = datetime(1970, 1, 1)
         plan = {}
+        loc_quants = quants.filtered(lambda q: q.location_id == location)
 
         def plain_quant():
             quant = loc_quants.filtered(lambda q: not q.lot_id and not q.package_id and not q.owner_id)[:1]
@@ -368,15 +440,17 @@ class SohPhysicalInventoryWizard(models.TransientModel):
             return quant
 
         if diff > 0:
-            lot_quants = loc_quants.filtered(
-                lambda q: q.lot_id and not q.package_id and not q.owner_id
-            ).sorted(lambda q: q.in_date or oldest, reverse=True)
-            quant = lot_quants[:1] or plain_quant()
+            lot_quants = self._lot_quants_of(loc_quants) \
+                or self._lot_quants_of(quants.filtered(lambda q: q.quantity))
+            quant = lot_quants.sorted(lambda q: q.in_date or oldest, reverse=True)[:1] or plain_quant()
             plan[quant] = quant.quantity + diff
             return plan
 
         remaining = -diff
-        for quant in loc_quants.filtered(lambda q: q.quantity > 0).sorted(lambda q: q.in_date or oldest):
+        stock = quants.filtered(lambda q: q.quantity > 0)
+        if product.product_tmpl_id.lot_valuated:
+            stock = stock.filtered(lambda q: q.lot_id)
+        for quant in stock.sorted(lambda q: q.in_date or oldest):
             take = min(quant.quantity, remaining)
             plan[quant] = quant.quantity - take
             remaining -= take
@@ -425,12 +499,19 @@ class SohPhysicalInventoryWizard(models.TransientModel):
             # the displayed unit), so unchanged rows never create stock moves.
             if abs(diff * factor) < 0.0005:
                 diff = 0.0
+            plan = {}
             if not float_is_zero(diff, precision_rounding=product.uom_id.rounding):
-                plan = self._plan_adjustments(
-                    product, location, quants.filtered(lambda q: q.location_id == location), diff)
+                plan = self._plan_adjustments(product, location, quants, diff)
                 for quant, new_qty in plan.items():
                     quant.inventory_quantity = new_qty
                     to_apply |= quant
+            # The Upload Log shows the location where most of the change was booked.
+            log_location = location
+            if plan:
+                moved = {}
+                for quant, new_qty in plan.items():
+                    moved[quant.location_id] = moved.get(quant.location_id, 0.0) + abs(new_qty - quant.quantity)
+                log_location = max(moved, key=moved.get)
             if not line.is_edited:
                 continue  # the Upload Log lists only rows changed in the file
             log_lines.append((0, 0, {
@@ -440,7 +521,7 @@ class SohPhysicalInventoryWizard(models.TransientModel):
                 'downloaded_qty': line.downloaded_qty,
                 'counted_qty': line.counted_qty,
                 'stock_change': diff * factor,
-                'location_id': location.id,
+                'location_id': log_location.id,
             }))
 
         for company in to_apply.company_id:

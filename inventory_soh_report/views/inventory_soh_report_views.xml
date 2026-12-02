@@ -123,6 +123,12 @@
                        options="{'digits': [16, 3]}"
                        sum="Total Purchased"/>
 
+                <field name="qty_produced"
+                       string="Produced"
+                       optional="show"
+                       options="{'digits': [16, 3]}"
+                       sum="Total Produced"/>
+
                 <field name="qty_consumption"
                        string="Consumption"
                        optional="show"
